@@ -23,6 +23,7 @@ import hashlib
 import pythoncom
 import base64
 import psutil
+import win32com.client
 import win32file
 
 import shutil
@@ -1868,6 +1869,39 @@ def file_conf_read(fullpath:str, encoding:str='utf-8'
 		for param, value in sect_params.items():
 			if value.isdigit(): sect_params[param] = int(value)
 	return confdict
+
+def drive_list_p():
+	r'''
+	Return a list of dicts, one per physical drive
+	, with WMI metadata and drive letters.
+	'''
+	wmi = win32com.client.GetObject("winmgmts:root\\cimv2")
+	disks = wmi.ExecQuery("SELECT * FROM Win32_DiskDrive")
+	drives = []
+	for d in disks:
+		idx = int(d.Index)
+		letters = []
+		for part in d.Associators_("Win32_DiskDriveToDiskPartition"):
+			for ld in part.Associators_("Win32_LogicalDiskToPartition"):
+				if ld.DeviceID:
+					letters.append(ld.DeviceID)
+
+		drives.append(
+			{
+				"index": idx,
+				"name": f"PhysicalDrive{idx}",
+				"model": d.Model or "",
+				"serial": d.SerialNumber or "",
+				"interface": d.InterfaceType or "",
+				"size_bytes": int(d.Size) if d.Size else 0,
+				"partitions": int(d.Partitions) if d.Partitions is not None else 0,
+				"device_id": d.DeviceID or "",
+				"letters": letters,
+			}
+		)
+
+	drives.sort(key=lambda x: x["index"])
+	return drives
 	
 DriveIO = namedtuple(
 	'DriveIO'
@@ -1887,6 +1921,7 @@ def drive_io(drive_num:int=-1)->Generator[DriveIO|dict, None, None]:
 			file_size_str(next(dio)[0].total_bytes_delta)
 		)
 
+	For a list of physical drives, see `drive_list_p`
 	'''
 	prev, prev_time = {}, 0
 	while True:
@@ -2765,6 +2800,72 @@ def dir_last(fullpath, subdirs:bool=True
 	'''
 	candidates = dir_files(fullpath, subdirs=subdirs, **rules)
 	return max(candidates, key=sort_function)
+
+def _parse_dmtf_datetime(dmtf):
+	"""Convert a WMI DMTF datetime string into a timezone-aware datetime."""
+	if not dmtf or len(dmtf) < 25:
+		return None
+	try:
+		year   = int(dmtf[0:4])
+		month  = int(dmtf[4:6])
+		day    = int(dmtf[6:8])
+		hour   = int(dmtf[8:10])
+		minute = int(dmtf[10:12])
+		second = int(dmtf[12:14])
+		micro  = int(dmtf[15:21])
+		sign   = -1 if dmtf[21] == '-' else 1
+		offset_min = int(dmtf[22:25])
+		tz = tzone(sign * tdelta(minutes=offset_min))
+		aware = dtime(year, month, day, hour, minute, second, micro, tzinfo=tz)
+		return aware.replace(tzinfo=None)
+	except (ValueError, IndexError):
+		return None
+
+def _wql_escape(s):
+	' Escape backslashes for a WQL string literal. '
+	return s.replace('\\', '\\\\')
+
+
+def _volume_guid_for_letter(svc, drive_letter):
+	r'''
+	Map a drive letter (e.g. 'C') to its Win32_Volume DeviceID,
+	which is the volume GUID path used by Win32_ShadowCopy.VolumeName.
+	Example return: '\\\\?\\Volume{3c0a6eed-1b4c-4e90-a25b-8af1af46e368}\\'
+	Returns None if the volume can't be found.
+	'''
+	drive = f"{drive_letter.upper()}:"
+	candidates = [
+		("DriveLetter", _wql_escape(drive)),
+		("Name",        _wql_escape(drive + "\\")),
+	]
+	for prop, val in candidates:
+		q = f"SELECT DeviceID FROM Win32_Volume WHERE {prop}='{val}'"
+		for v in svc.ExecQuery(q):
+			return v.DeviceID
+	return None
+
+def sys_shadow_copy_latest(volume_letter:str)->dtime|None:
+	r'''
+	Returns the creation date of the most
+	recent shadow copy for the given volume letter (e.g. 'C').
+	Returns None if no shadow copies exist for that volume.  
+	Requires elevated privileges.  
+	'''
+	locator = win32com.client.Dispatch("WbemScripting.SWbemLocator")
+	svc = locator.ConnectServer(".", r"root\cimv2")
+	vol_guid = _volume_guid_for_letter(svc, volume_letter)
+	if vol_guid is None:
+		dev_print(f"Could not resolve drive {volume_letter.upper()}: to a volume GUID.")
+		return None
+	wql_vol = _wql_escape(vol_guid)
+	query = f"SELECT InstallDate FROM Win32_ShadowCopy WHERE VolumeName='{wql_vol}'"
+	results = svc.ExecQuery(query)
+	latest = None
+	for item in results:
+		dt = _parse_dmtf_datetime(item.InstallDate)
+		if dt is not None and (latest is None or dt > latest):
+			latest = dt
+	return latest
 
 
 

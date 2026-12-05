@@ -314,7 +314,8 @@ def _read_sys_cpu_time() -> tuple[int, int, int]:
 		return _ft_to_int(idle), _ft_to_int(k), _ft_to_int(u)
 	return -1, -1, -1
 
-def proc_get(process, cmd_filter:str = '', user_filter:str = '')->int|None:
+def proc_get(process, cmd_filter:str='', user_filter:str=''
+, strip_pc:bool=True)->int|None:
 	r'''
 	Returns PID if the process with the specified name exists or None  
 	*process* - image name or PID.  
@@ -360,7 +361,10 @@ def proc_get(process, cmd_filter:str = '', user_filter:str = '')->int|None:
 
 			if need_user:
 				usr = _read_user(handle)
-				if not usr or usr.lower() != user_filter:
+				if not usr: continue
+				if strip_pc and '\\' in usr:
+					usr = usr.split('\\')[1]
+				if usr.lower() != user_filter:
 					continue
 
 			return pid
@@ -834,15 +838,12 @@ def proc_list(name:str='', cmd_filter:str='', user_filter:str=''
 		pids = _pids_by_name(name_lower)
 	else:
 		pids = _enumerate_all_pids()
-
 	for pid in pids:
 		if pid == 0:
 			continue  # System Idle Process, skip
-
 		access = winapi.PROCESS_QUERY_LIMITED_INFORMATION
 		if need_cmd:
 			access |= winapi.PROCESS_VM_READ
-
 		handle = winapi.kernel32.OpenProcess(access, False, pid)
 		if not handle:
 			continue
@@ -865,6 +866,8 @@ def proc_list(name:str='', cmd_filter:str='', user_filter:str=''
 				usr = _read_user(handle)
 				if not usr:
 					continue
+				if strip_pc and '\\' in usr:
+					usr = usr.split('\\')[1]
 				if usr.lower() != user_filter:
 					continue
 				pre_user = usr
@@ -928,39 +931,80 @@ def proc_handle_num(process)->int:
 	if (pid := proc_get(process)) == None: return -1
 	return psutil.Process(pid=pid).num_handles()
 
-def proc_close(process, timeout:int=10
-, cmd_filter:str=None)->int:
+def proc_close(pid:int, timeout:int=10)->bool:
 	r'''
-	Kills the process *softly*. Returns `True` if process
-	was closed *softly* and `False` if process was killed
-	after timeout.
+	Tries to close the process *softly* via an escalation chain:
+	  1. WM_SYSCOMMAND/SC_CLOSE to the main window (simulates clicking X)
+	  2. PostThreadMessage(WM_QUIT) to break the message loop
+	  3. Process.kill() as last resort
+
+	Returns `True` if the process exited cleanly within the timeout,
+	`False` if it had to be killed.
+
+	We intentionally do NOT post raw WM_CLOSE to all windows — that causes
+	heap corruption (c0000374) in some apps, notably MS Access.
+	See: Microsoft KB Q105520.
 	'''
-	def collect_windows(hwnd, param=None):
-		nonlocal windows
-		windows.append(hwnd)
+
+	def find_windows(hwnd, lparam):
+		try:
+			tid, wpid = win32process.GetWindowThreadProcessId(hwnd)
+			if wpid == pid:
+				windows.append((hwnd, tid))
+		except Exception:
+			pass
 		return True
-	
-	if (pid := proc_get(process, cmd_filter)) == None: return -1
 	windows = []
 	try:
-		for thread in psutil.Process(pid).threads():
-			win32gui.EnumThreadWindows(thread.id, collect_windows, None)
-	except psutil.NoSuchProcess:
-		dev_print('process is gone')
+		win32gui.EnumWindows(find_windows, None)
+	except Exception:
 		pass
-	for hwnd in windows:
+	if not windows:
 		try:
-			win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
-		except Exception as e:
-			pass
-	for _ in range(timeout):
-		time.sleep(1)
-		if not psutil.pid_exists(pid): return True
+			Process(pid).kill()
+		except OSError:
+			dev_print(f'PID={pid} was not found')
+		return False
+	main_hwnd = None
+	main_thread_id = windows[0][1]   # fallback: thread from any window
+	for hwnd, tid in windows:
+		if win32gui.IsWindowVisible(hwnd):
+			main_hwnd = hwnd
+			main_thread_id = tid
+			break
 	try:
-		psutil.Process(pid).kill()
-	except ProcessLookupError:
-		dev_print(f'PID {pid} was not found')
-	return False
+		handle = win32api.OpenProcess(win32con.SYNCHRONIZE, False, pid)
+	except pywintypes.error:
+		dev_print('process is gone')
+		return True
+	try:
+		if main_hwnd is not None:
+			try:
+				win32gui.PostMessage(
+					main_hwnd, win32con.WM_SYSCOMMAND,
+					win32con.SC_CLOSE, 0,
+				)
+			except Exception:
+				pass
+			result = win32event.WaitForSingleObject(handle, timeout * 1000)
+			if result == win32event.WAIT_OBJECT_0:
+				return True
+		try:
+			win32api.PostThreadMessage(
+				main_thread_id, win32con.WM_QUIT, 0, 0,
+			)
+		except Exception:
+			pass
+		result = win32event.WaitForSingleObject(handle, 3000)
+		if result == win32event.WAIT_OBJECT_0:
+			return True
+		try:
+			Process(pid).kill()
+		except OSError:
+			dev_print(f'PID={pid} was not found')
+		return False
+	finally:
+		win32api.CloseHandle(handle)
 
 def proc_fpath(process)->str:
 	r'''

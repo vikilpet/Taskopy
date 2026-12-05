@@ -1,17 +1,3 @@
-import time
-import ctypes
-import ctypes.wintypes
-import win32con
-import keyboard
-from collections import namedtuple
-try:
-	from .tools import warning, patch_import, qprint, value_to_unit \
-	, tcon
-	import plugins.winapi as winapi
-except ImportError:
-	warning = print
-	import winapi
-
 r'''
 Key codes: https://docs.microsoft.com/en-us/windows/desktop/inputdev/virtual-key-codes
 https://github.com/boppreh/keyboard
@@ -66,6 +52,28 @@ How to find a key name (exit on *space*):
 		if keyboard_event.name == 'space': break
 
 '''
+import time
+import ctypes
+import ctypes.wintypes
+import win32con
+import keyboard
+import win32api
+from collections import namedtuple
+try:
+	from .tools import warning, patch_import, qprint, value_to_unit \
+	, tcon
+	import plugins.winapi as winapi
+except ImportError:
+	warning = print
+	import winapi
+
+MODIFIER_KEYS = {
+	win32con.VK_LSHIFT, win32con.VK_RSHIFT,
+	win32con.VK_LCONTROL, win32con.VK_RCONTROL,
+	win32con.VK_LMENU, win32con.VK_RMENU,
+	win32con.VK_LWIN, win32con.VK_RWIN,
+}
+
 
 _KeyMap = namedtuple('KeyMap', ('vkey', 'modifier', 'func', 'args'))
 
@@ -179,18 +187,53 @@ key_press = keyboard.press
 key_release = keyboard.release
 key_wait = keyboard.wait
 
-def key_release_wait(keys:str, timeout='10 ms'):
+def key_release_wait(keys:str, poll_interval='10 ms'):
 	r'''
 	Wait until all the keys are released.  
 	*keys* - a string with hotkey for a task like 'ctrl+shift+m'  
 	Use this if you want to send keystrokes by hotkey.  
 	'''
-	timeout = value_to_unit(timeout, 'sec')
+	poll_interval = value_to_unit(poll_interval, 'sec')
 	while True:
 		if any( map( keyboard.is_pressed, keys.split('+') ) ):
-			time.sleep(timeout)
+			time.sleep(poll_interval)
 		else:
 			break
+
+def key_any_is_pressed():
+	r'''
+	Returns True if any standard key is currently held down
+	'''
+	for vk in range(0x01, 0xFF):
+		if win32api.GetAsyncKeyState(vk) & 0x8000:
+			return True
+	return False
+
+def key_any_release_wait(timeout=2.0, poll_interval=0.01
+, settle_time=0.05):
+	r'''
+	Blocks until no keys are currently held down.  
+	Returns True on success, False on timeout.  
+
+		asrt( bmark(key_any_release_wait), 60_000_000 )
+	
+	'''
+	start = time.monotonic()
+	while True:
+		state = win32api.GetKeyboardState()
+		if any(value & 0x80 for value in state):
+			if time.monotonic() - start > timeout:
+				return False
+			time.sleep(poll_interval)
+			continue
+		if any(win32api.GetAsyncKeyState(vk) & 0x8000 for vk in MODIFIER_KEYS):
+			if time.monotonic() - start > timeout:
+				return False
+			time.sleep(poll_interval)
+			continue
+		if time.monotonic() - start > timeout:
+			return False
+		time.sleep(poll_interval)
 
 if __name__ == '__main__':
 	r'''

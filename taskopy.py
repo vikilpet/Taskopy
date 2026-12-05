@@ -24,6 +24,8 @@ import msvcrt
 import queue
 import pythoncom
 import plugins.winapi as winapi
+import atexit
+import subprocess
 from plugins.constants import *
 from plugins.tools import *
 from plugins.tools import _tlog, _thread_pop
@@ -195,7 +197,6 @@ class HookKB:
 		)
 		if not self.hook_id:
 			raise Exception('Hook error: ' + winapi.get_last_error())
-
 WM_EVENTS = {WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP}
 CTRL_KEYS = {win32con.VK_LCONTROL, win32con.VK_RCONTROL}
 SHIFT_KEYS = {win32con.VK_LSHIFT, win32con.VK_RSHIFT}
@@ -275,19 +276,20 @@ def hook_consumer(data:tuple):
 			return
 		hook_kb = tasks.hook_kb
 		hook_kb.last_input_time = dtime.now()
+		is_down = wParam in KEY_DOWN
 		if vkCode in CTRL_KEYS:
-			hook_kb.ctrl_is_pressed = wParam in KEY_DOWN
+			hook_kb.ctrl_is_pressed = is_down
 			run_any_key_task()
 			return
 		if vkCode in SHIFT_KEYS:
-			hook_kb.shift_is_pressed = wParam in KEY_DOWN
+			hook_kb.shift_is_pressed = is_down
 			run_any_key_task()
 			return
 		if vkCode in ALT_KEYS:
-			hook_kb.alt_is_pressed = wParam in KEY_DOWN
+			hook_kb.alt_is_pressed = is_down
 			run_any_key_task()
 			return
-		if not wParam in KEY_DOWN:
+		if not is_down:
 			run_any_key_task()
 			return
 		candidates = tasks.hotkeys_nb.get(vkCode, ())
@@ -1350,8 +1352,8 @@ class TaskBarIcon(wx.adv.TaskBarIcon):
 			, self.on_disable
 		)
 		create_menu_item(menu, lang.menu_list_run_tasks, self.running_tasks)
+		create_menu_item(menu, lang.menu_restart, self.on_restart)
 		if sett.dev:
-			create_menu_item(menu, lang.menu_restart, self.on_restart)
 			create_menu_item(menu, lang.menu_edit_settings, self.on_edit_settings)
 		if sett.dev or keyboard.is_pressed('shift'):
 			create_menu_item(menu, lang.menu_command, self.run_command)
@@ -1452,7 +1454,7 @@ class TaskBarIcon(wx.adv.TaskBarIcon):
 			dev_print(f'tasks.close exception: {exc}')
 		finally:
 			app.tasks = None
-		app.que_log.stop()
+		app.que_log.stop(timeout=1.0)
 		app.que_hook.stop()
 		app.que_wxdialog.stop()
 		app.que_speech.put((None, None))
@@ -1467,12 +1469,12 @@ class TaskBarIcon(wx.adv.TaskBarIcon):
 		return True
 	
 	def on_query_end_session(self, event:wx.CloseEvent):
-		dev_print('query end of session')
-		self.on_exit(is_end_session=True)
-		event.Skip(False)
+		if app.tasks:
+			tlog('[app] query end of session: exit')
+			self.on_exit(is_end_session=True)
+		event.Skip()
 
 	def on_end_session(self, event:wx.CloseEvent):
-		dev_print('end of session')
 		if app.tasks: self.on_exit(is_end_session=True)
 		event.Skip(False)
 
@@ -1555,23 +1557,58 @@ class TaskBarIcon(wx.adv.TaskBarIcon):
 		if state == None: state = not tasks.enabled
 		tasks.enabled = state
 		app.enabled = state
+		tname = task_name() or '?'
 		if state:
 			win32api.SetConsoleTitle(APP_NAME)
-			con_log(f'{APP_NAME} enabled', tname='app')
+			con_log(f'{APP_NAME} enabled', tname=f'{tname}>app')
 		else:
 			win32api.SetConsoleTitle(f'{APP_NAME} (disabled)')
-			con_log(f'{APP_NAME} disabled', tname='app')
+			con_log(f'{APP_NAME} disabled', tname=f'{tname}>app')
 		self.set_icon(dis=not state)
-	
+
+	def _restart_env(self)->dict:
+		r'''
+		Environment for the new instance. In PyInstaller *onefile* mode
+		the child must start as a new top-level instance, or it reuses
+		the parent's `_MEIxxxx` folder, which the parent deletes on exit.
+		'''
+		env = os.environ.copy()
+		if getattr(sys, 'frozen', False):
+			env['PYINSTALLER_RESET_ENVIRONMENT'] = '1'
+		return env
+
+	def _restart_cmdline(self)->list[str]:
+		r'''
+		Returns the command line of the current process as a list
+		so the new instance starts exactly the same way.
+		'''
+		if getattr(sys, 'frozen', False):
+			return [sys.executable] + sys.argv[1:]
+		return [sys.executable, os.path.abspath(sys.argv[0])] + sys.argv[1:]
+
 	def on_restart(self, event=None, force:bool=False):
+		r'''
+		Restarts the application with the same command line.  
+		*force* - do not ask about running tasks.  
+		'''
+		cmd = self._restart_cmdline()
+		env = self._restart_env()
 
-		ext = '.exe' if getattr(sys, 'frozen', False) else '.py'
-		fpath = os.path.join(APP_PATH, APP_NAME + ext)
-		args = ' '.join(sys.argv[1:])
-		is_exit = self.on_exit()
-		if not force and not is_exit: return
-		file_open(fpath, parameters=args)
+		def start_new_instance():
+			try:
+				subprocess.Popen(
+					cmd
+					, cwd=APP_PATH
+					, env=env
+					, creationflags=subprocess.CREATE_NEW_CONSOLE
+					, close_fds=True
+				)
+			except Exception as exc:
+				print(f'restart failed: {repr(exc)}')
 
+		if is_dev(): ttprint('restart: ' + subprocess.list2cmdline(cmd))
+		if not self.on_exit(force=force): return
+		atexit.register(start_new_instance)
 
 class App(wx.App):
 
@@ -1584,9 +1621,9 @@ class App(wx.App):
 		self.show_window = self.taskbaricon.on_left_down
 		self.app_pid = win32process.GetCurrentProcessId()
 		self.app_hwnd:int = 0
-		self.frame.Bind(wx.EVT_QUERY_END_SESSION
+		self.Bind(wx.EVT_QUERY_END_SESSION
 		, self.taskbaricon.on_query_end_session)
-		self.frame.Bind(wx.EVT_END_SESSION
+		self.Bind(wx.EVT_END_SESSION
 		, self.taskbaricon.on_end_session)
 		self.cmd_args:argparse.Namespace = argparse.Namespace()
 		self.is_cmd_task:bool = False
@@ -1712,6 +1749,12 @@ def _speech_worker():
 		except Exception as exc:
 			print(f'_speech_worker CoUninitialize exception: {exc}')
 
+def _console_ctrl_handler(ctrl_type:int)->bool:
+	if ctrl_type in (win32con.CTRL_CLOSE_EVENT,):
+		if app.tasks: app.exit(force=True)
+		return True
+	return False
+
 def main():
 
 	def wait_exit(event, timeout=60.0):
@@ -1778,6 +1821,7 @@ def main():
 		app.cmd_args = cmd_args
 		app.icons = icon_file_load('resources\\icon.ico')
 		app._win_save()
+		win32api.SetConsoleCtrlHandler(_console_ctrl_handler, True)
 		if load_crontab():
 			if cmd_args.task:
 				event = threading.Event()

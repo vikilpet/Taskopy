@@ -39,7 +39,7 @@ from .plugin_filesystem import var_lst_get, path_get, file_name, file_dir
 from .plugin_process import proc_wait
 
 
-_USER_AGENT = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36'}
+_USER_AGENT = {'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36'}
 _SPEED_UNITS = {'gb': 1_073_741_824, 'mb': 1_048_576, 'kb': 1024, 'b': 1}
 LAN_DOMAINS = ('lan', 'local', 'home')
 _RE_PING_LOSS = re.compile(r'\((\d+)%')
@@ -414,20 +414,46 @@ def html_element(url:str, element
 	else:
 		parser = parser = BeautifulSoup(html, 'lxml')
 	if element_num == 'all':
-		found_elem = parser.find_all(**element)
-		if found_elem:
-			if clean:
-				if attrib:
-					return [e.get(attrib, None) for e in found_elem]
+		if isinstance(parser, BeautifulSoup):
+			found_elem = parser.find_all(**element)
+			if found_elem:
+				if clean:
+					if attrib:
+						return [e.get(attrib, None) for e in found_elem]
+					else:
+						return [clean_white(e.get_text()) for e in found_elem]
 				else:
-					return [clean_white(e.get_text()) for e in found_elem]
+					if attrib:
+						return [e.get(attrib, None) for e in found_elem]
+					else:
+						return list(map(str, found_elem))
 			else:
-				if attrib:
-					return [e.get(attrib, None) for e in found_elem]
-				else:
-					return list(map(str, found_elem))
+				raise Exception('html_element: element not found')
 		else:
-			raise Exception('html_element: element not found')
+			found_elem = parser.xpath(element)
+			if found_elem:
+				result_all = []
+				for e in found_elem:
+					if isinstance(e, str):
+						if clean:
+							result_all.append(clean_white(e))
+						else:
+							result_all.append(str(e))
+					else:
+						if attrib:
+							result_all.append(e.get(attrib, None))
+						elif clean:
+							result_all.append(tag_sep.join(
+								clean_white(t) for t in e.itertext()
+								if not t.isspace()
+							))
+						else:
+							result_all.append(
+								lxml.etree.tostring(e, encoding=str)
+							)
+				return result_all
+			else:
+				raise Exception('html_element: element not found')
 	for elem in element_li:
 		if isinstance(parser, BeautifulSoup):
 			if len(element_li) == 1:

@@ -100,7 +100,7 @@ This is what you need to put in round brackets in task (function). It is not act
 Format: **option name** (default value) — description.
 
 - **date** (None) - date and time for the task, e.g. '2020.09.01 22:53'. You can use '\*' as a placeholder to run every year or month, etc. Note: the task will not be started exactly in the first second of the specified minute.
-- **event_log** (None) - the name of the Windows log (System, Application, Security, Setup), i.e. run the task on new events in this log. To test you can create a new event with this command in cmd:
+- **event_log** (None) - the name of the Windows log (*System, Application, Security, Setup*), i.e. run the task on new events in this log. To test you can create a new event with this command in cmd:
 
 	eventcreate /ID 174 /L Application /T Information /D "Test"
 
@@ -113,6 +113,11 @@ Format: **option name** (default value) — description.
 			, menu=False, log=False
 		):
 			balloon(f'Event (ID {data.EventID}): {data.Provider}\n{data.TimeCreated}')
+	
+	TIPS
+	
+	- it is better not to use the parameter *single=True* in tasks that handle events.
+	- Allow user read *Security* journal: open Computer Management → Local Users and Groups → Groups → Event Log Readers, then add the user or group. Sign out and back in so the new group membership takes effect.
 
 - **event_xpath** ('*') - XPath to filter events. Case-sensitive. Example:
 

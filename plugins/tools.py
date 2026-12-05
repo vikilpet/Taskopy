@@ -74,7 +74,7 @@ except ModuleNotFoundError:
 	import plugins.cache as cache
 
 APP_NAME = 'Taskopy'
-APP_VERSION = 'v2026-10-11'
+APP_VERSION = 'v2026-12-05'
 APP_FULLNAME = APP_NAME + ' ' + APP_VERSION
 if getattr(sys, 'frozen', False):
 	APP_PATH = os.path.dirname(sys.executable)
@@ -213,11 +213,12 @@ class TQueue(Queue):
 	def stop(self, timeout:float=0.0, polling_interval:float=0.001):
 		r'''
 		Stop consumer thread  
-		*timeout* - we'll wait this many seconds until the queue clears.  
+		*timeout* - we'll wait this many seconds until all items
+		are processed by the consumer (not just taken from the queue).  
 		'''
 		if timeout:
 			start = time.time()
-			while not self.empty():
+			while self.unfinished_tasks:
 				if time.time() - start >= timeout: break
 				time.sleep(polling_interval)
 		self.put(self._stop_sentinel)
@@ -282,7 +283,7 @@ def _get_parents(limit:int=6)->list:
 
 _TASK_NAME_SKIP = {'tprint', 'dev_print', 'tdebug', 'con_log', 'dialog'
 , 'msgbox', 'inputbox', 'file_dialog', 'dir_dialog', 'wrapper'
-, 'run', '_bootstrap', '_bootstrap_inner', '<module>'}
+, 'run', '_bootstrap', '_bootstrap_inner', '<module>', 'tprintm'}
 
 def task_name(is_human:bool=False, with_parent:bool=False)->str:
 	r'''
@@ -1403,6 +1404,15 @@ def tprint(*msgs, tname:str|None=None, short:bool=False
 	else:
 		qprint(msg)
 
+def tprintm(*msg, **kwargs)->bool:
+	r'''
+	Same as tprint, but only if `task_is_manual()`  
+	'''
+	if not task_is_manual(): return False
+	tprint(*msg, **kwargs)
+	return True
+
+
 @functools.cache
 def is_con()->bool:
 	r'''
@@ -1819,6 +1829,7 @@ def table_print(
 	, trim_func=None
 	, trim_placeholder:str='...'
 	, qprint=qprint
+	, right_align:tuple|None=None
 ):
 	r'''
 	Print list of lists/tuples as a table.
@@ -1842,7 +1853,9 @@ def table_print(
 	set then `str_short` will be used. The function
 	receives a string and its maximum length as an input.
 	For full file paths it is better to use `path_short`  
-	
+	*right_align* - tuple with column numbers to be
+	aligned to the right.  
+
 	Example:
 
 		table = [
@@ -1927,14 +1940,17 @@ def table_print(
 			rows.sort(key=sort_key, reverse=sorting_rev)
 	else:
 		if headers: rows.insert(0, headers)
-	digital = []
-	for col_num in range(len(rows[0])):
-		col_values = (row[col_num] for row in rows[(1 if use_headers else 0):])
-		if all(
-			v in consider_empty or isinstance(v, (int, float))
-			for v in col_values
-		):
-			digital.append(col_num)
+	col_right_align = []
+	if right_align:
+		col_right_align = right_align
+	else:
+		for col_num in range(len(rows[0])):
+			col_values = (row[col_num] for row in rows[(1 if use_headers else 0):])
+			if all(
+				v in consider_empty or isinstance(v, (int, float))
+				for v in col_values
+			):
+				col_right_align.append(col_num)
 	new_rows = []
 	for row in rows:
 		new_row = []
@@ -1970,7 +1986,7 @@ def table_print(
 		max_col_len = tuple( max( map(len, col) ) for col in zip(*rows) )
 		table_width = max_table_width
 	template = col_pad.join([
-		('{{:{}{}}}').format(('>' if n in digital else '<' ), s)
+		('{{:{}{}}}').format(('>' if n in col_right_align else '<' ), s)
 		for n, s in enumerate(max_col_len)
 	])
 	if headers: rows.pop(0)
