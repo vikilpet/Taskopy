@@ -74,7 +74,7 @@ except ModuleNotFoundError:
 	import plugins.cache as cache
 
 APP_NAME = 'Taskopy'
-APP_VERSION = 'v2026-12-05'
+APP_VERSION = 'v2026-12-14'
 APP_FULLNAME = APP_NAME + ' ' + APP_VERSION
 if getattr(sys, 'frozen', False):
 	APP_PATH = os.path.dirname(sys.executable)
@@ -3434,7 +3434,23 @@ def _init():
 	from .plugin_system import icon_file_load
 	setattr(app, 'icons', icon_file_load('resources\\icon.ico'))
 	__builtins__['app'] = app
+
+def gdic_get(key:str, factory):
+	r'''
+	Returns the shared object stored in `gdic` under *key*.
+	If it's missing, creates it with *factory()* and stores it.
+	Thread-safe: when two threads call it at the same moment,
+	both get the same object. Survives hot reloading.
+
+		lock = gdic_get_or_create('myplugin.lock', threading.Lock)
+		cache = gdic_get_or_create('myplugin.cache', dict)
 	
+	'''
+	value = gdic.get(key)
+	if value is None:
+		value = gdic.setdefault(key, factory())
+	return value
+
 if __name__ != '__main__':
 	patch_import()
 	_init()

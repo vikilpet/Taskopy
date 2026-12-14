@@ -9,6 +9,7 @@ comctl32 = ctypes.WinDLL('comctl32', use_last_error=True)
 shell32 = ctypes.WinDLL('shell32', use_last_error=True)
 ole32 = ctypes.WinDLL('ole32', use_last_error=True)
 psapi = ctypes.WinDLL('psapi', use_last_error=True)
+dwmapi = ctypes.WinDLL('dwmapi', use_last_error=True)
 
 HICON = wintypes.HICON
 UINT = wintypes.UINT
@@ -238,6 +239,16 @@ user32.SetFocus.argtypes          = [wintypes.HWND]
 user32.keybd_event.restype        = None
 user32.keybd_event.argtypes       = [wintypes.BYTE, wintypes.BYTE,
                                     wintypes.DWORD, ULONG_PTR]
+user32.HungWindowFromGhostWindow.argtypes = (wintypes.HWND,)
+user32.HungWindowFromGhostWindow.restype = wintypes.HWND
+user32.IsHungAppWindow.argtypes = (wintypes.HWND,)
+user32.IsHungAppWindow.restype = wintypes.BOOL
+
+dwmapi.DwmGetWindowAttribute.argtypes = (
+	wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD
+)
+dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long  # HRESULT
+DWMWA_CLOAKED = 14
 
 def get_last_error()->str:
 	r'''

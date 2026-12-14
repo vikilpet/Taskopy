@@ -1470,7 +1470,6 @@ class TaskBarIcon(wx.adv.TaskBarIcon):
 	
 	def on_query_end_session(self, event:wx.CloseEvent):
 		if app.tasks:
-			tlog('[app] query end of session: exit')
 			self.on_exit(is_end_session=True)
 		event.Skip()
 

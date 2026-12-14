@@ -22,8 +22,9 @@ import pythoncom
 import contextlib
 import winerror
 import pywintypes
+import threading
 from .tools import dev_print, tprint, patch_import \
-, thread_start, _SIZE_UNITS, winapi, cache, is_con, is_dev
+, thread_start, _SIZE_UNITS, winapi, cache, is_con, is_dev, gdic_get
 from .plugin_filesystem import path_get
 from .plugin_system import win_list_top, win_get
 
@@ -372,14 +373,18 @@ def proc_get(process, cmd_filter:str='', user_filter:str=''
 			winapi.kernel32.CloseHandle(handle)
 
 	return None
+_GV_LAUNCH_LOCK = 'plugin_process.launch_lock'
+_GV_STDIN_LOCK = 'plugin_process.stdin_lock'
+_GV_STDIN_PIPES = 'plugin_process.stdin_pipes'
 
-def _create_pipe():
-	sa = pywintypes.SECURITY_ATTRIBUTES()
+def _create_stdin_pipe():
+	''' Returns (read_end inheritable, write_end NOT inheritable) '''
+	sa = win32security.SECURITY_ATTRIBUTES()
 	sa.bInheritHandle = True
-	read_handle, write_handle = win32pipe.CreatePipe(sa, 0)
-	win32api.SetHandleInformation(read_handle, win32con.HANDLE_FLAG_INHERIT, 0)
-	return read_handle, write_handle
-	
+	rd, wr = win32pipe.CreatePipe(sa, 0)
+	win32api.SetHandleInformation(wr, win32con.HANDLE_FLAG_INHERIT, 0)
+	return rd, wr
+
 def _reader_thread(pipe, buffer_list):
 	while True:
 		try:
@@ -394,6 +399,13 @@ def _reader_thread(pipe, buffer_list):
 			else:
 				raise
 
+def _create_pipe():
+	sa = pywintypes.SECURITY_ATTRIBUTES()
+	sa.bInheritHandle = True
+	read_handle, write_handle = win32pipe.CreatePipe(sa, 0)
+	win32api.SetHandleInformation(read_handle, win32con.HANDLE_FLAG_INHERIT, 0)
+	return read_handle, write_handle
+
 def proc_wait(
 	cmd:str
 	, priority=win32process.NORMAL_PRIORITY_CLASS
@@ -403,74 +415,122 @@ def proc_wait(
 	, encoding:str='utf-8'
 	, encoding_errors:str='replace'
 	, create_console:bool=True
+	, stdin_pipe:bool=False
 )->tuple[int, str, str]:
 	r'''
 	Start the process and wait for it to complete.  
-	Returns k(return code, stdout, stderr)  
+	Returns (return code, stdout, stderr)  
 	*cmd* - command line with the program and its arguments  
 	*cwd* - current working directory  
 	*create_console* - to catch output of some programs  
 	*env* - add this variables to the environment (not replace all)  
+	*stdin_pipe* - give the process a stdin pipe, so other taskopy
+	  tasks can send it keys with `proc_quit` (e.g. 'q' for ffmpeg).
+	  Takes precedence over *make_stdin*.
 	'''
-	stdout_read, stdout_write = _create_pipe()
-	stderr_read, stderr_write = _create_pipe()
-	stdin_handle = None
-	if make_stdin:
-		stdin_handle = win32file.CreateFile(
-			'NUL',
-			win32con.GENERIC_READ,
-			win32con.FILE_SHARE_READ,
-			None,
-			win32con.OPEN_EXISTING,
-			0,
-			None
-		)
-	startup = win32process.STARTUPINFO()
-	startup.dwFlags |= win32con.STARTF_USESTDHANDLES
-	startup.hStdOutput = stdout_write
-	startup.hStdError = stderr_write
-	if make_stdin: startup.hStdInput = stdin_handle
-	startup.dwFlags |= win32con.STARTF_USESHOWWINDOW
-	startup.wShowWindow = win32con.SW_HIDE
+	if env: env = {**os.environ, **env}
 	win_flag = win32con.CREATE_NEW_CONSOLE if create_console \
 		else win32con.CREATE_NO_WINDOW
 	creation_flags = win_flag | priority
-	if env: env = {**os.environ, **env}
-	proc_handle, thread_handle, proc_id, thread_id = win32process.CreateProcess(
-		None,
-		cmd,
-		None,
-		None,
-		True,
-		creation_flags,
-		env,
-		cwd,
-		startup
-	)
-	win32file.CloseHandle(stdout_write)
-	win32file.CloseHandle(stderr_write)
-	if stdin_handle: win32file.CloseHandle(stdin_handle)
-	stdout_chunks = []
-	stderr_chunks = []
-	thread_out = thread_start(_reader_thread, args=(stdout_read, stdout_chunks)
-	, ident='proc_wait out: ' + cmd)
-	thread_err = thread_start(_reader_thread, args=(stderr_read, stderr_chunks)
-	, ident='proc_wait err: ' + cmd)
-	win32event.WaitForSingleObject(proc_handle, win32event.INFINITE)
-	exit_code = win32process.GetExitCodeProcess(proc_handle)
-	win32api.CloseHandle(proc_handle)
-	win32api.CloseHandle(thread_handle)
-	thread_out.join()
-	thread_err.join()
-	win32file.CloseHandle(stdout_read)
-	win32file.CloseHandle(stderr_read)
-	stdout_data = b''.join(stdout_chunks)
-	stderr_data = b''.join(stderr_chunks)
+	stdout_read = stdout_write = stderr_read = stderr_write = None
+	stdin_handle = stdin_write = None
+	with gdic_get(_GV_LAUNCH_LOCK, threading.Lock):
+		try:
+			stdout_read, stdout_write = _create_pipe()
+			stderr_read, stderr_write = _create_pipe()
+			if stdin_pipe:
+				stdin_handle, stdin_write = _create_stdin_pipe()
+			elif make_stdin:
+				stdin_handle = win32file.CreateFile(
+					'NUL', win32con.GENERIC_READ, win32con.FILE_SHARE_READ,
+					None, win32con.OPEN_EXISTING, 0, None
+				)
+			startup = win32process.STARTUPINFO()
+			startup.dwFlags |= win32con.STARTF_USESTDHANDLES \
+				| win32con.STARTF_USESHOWWINDOW
+			startup.hStdOutput = stdout_write
+			startup.hStdError = stderr_write
+			if stdin_handle: startup.hStdInput = stdin_handle
+			startup.wShowWindow = win32con.SW_HIDE
+			proc_handle, thread_handle, proc_id, _ = \
+				win32process.CreateProcess(
+					None, cmd, None, None, True,
+					creation_flags, env, cwd, startup
+				)
+		except BaseException:
+			for h in (stdout_read, stderr_read, stdin_write):
+				if h: win32file.CloseHandle(h)
+			raise
+		finally:
+			for h in (stdout_write, stderr_write, stdin_handle):
+				if h: win32file.CloseHandle(h)
+	if stdin_write:
+		with gdic_get(_GV_STDIN_LOCK, threading.Lock):
+			gdic_get(_GV_STDIN_PIPES, dict)[proc_id] = stdin_write
+	try:
+		stdout_chunks = []
+		stderr_chunks = []
+		thread_out = thread_start(_reader_thread
+		, args=(stdout_read, stdout_chunks), ident='proc_wait out: ' + cmd)
+		thread_err = thread_start(_reader_thread
+		, args=(stderr_read, stderr_chunks), ident='proc_wait err: ' + cmd)
+		win32event.WaitForSingleObject(proc_handle, win32event.INFINITE)
+		exit_code = win32process.GetExitCodeProcess(proc_handle)
+		win32api.CloseHandle(proc_handle)
+		win32api.CloseHandle(thread_handle)
+		thread_out.join()
+		thread_err.join()
+	finally:
+		win32file.CloseHandle(stdout_read)
+		win32file.CloseHandle(stderr_read)
+		if stdin_write:
+			with gdic_get(_GV_STDIN_LOCK, threading.Lock):
+				pipes = gdic_get(_GV_STDIN_PIPES, dict)
+				if pipes.get(proc_id) is stdin_write:
+					del pipes[proc_id]
+					win32file.CloseHandle(stdin_write)
+
 	return (
 		exit_code
-		, stdout_data.decode(encoding=encoding, errors=encoding_errors)
-		, stderr_data.decode(encoding=encoding, errors=encoding_errors)
+		, b''.join(stdout_chunks).decode(encoding, encoding_errors)
+		, b''.join(stderr_chunks).decode(encoding, encoding_errors)
 	)
+
+
+def proc_quit(pid:int, keys:bytes=b'q', timeout:float=30
+, kill_timeout:float=5)->bool:
+	r'''
+	Sends *keys* to stdin of a process started by
+	`proc_wait(..., stdin_pipe=True)` (ffmpeg quits on 'q' and
+	finalizes the output file), kills it if it doesn't exit
+	in *timeout* seconds.
+	Works only inside taskopy (the pipe is held by taskopy).
+
+	Returns `True` if it exited gracefully, `False` if it was killed.
+	Raises:
+	  LookupError — the process wasn't started with stdin_pipe=True.
+	  ProcessLookupError — no process with this PID.
+	  TimeoutError — killed, but didn't exit in *kill_timeout*.
+	'''
+	proc = Process(pid=pid)
+	proc._check_protected()
+	handle = proc._open_for_close()
+	try:
+		with gdic_get(_GV_STDIN_LOCK, threading.Lock):
+			wr = gdic_get(_GV_STDIN_PIPES, dict).pop(pid, None)
+		if wr is None:
+			raise LookupError(
+				f'PID={pid} has no stdin pipe (not started with stdin_pipe=True)'
+			)
+		try:
+			win32file.WriteFile(wr, keys)
+		finally:
+			win32file.CloseHandle(wr)
+		if proc._exited(handle, timeout):
+			return True
+		return proc._terminate(handle, kill_timeout)
+	finally:
+		win32api.CloseHandle(handle)
 
 def proc_start(
 	proc_path:Iterable
@@ -636,6 +696,61 @@ def proc_exists(pid:int)->bool:
 	except win32api.error:
 		return False
 
+_GONE_ERRORS = (
+	winerror.ERROR_INVALID_WINDOW_HANDLE,  # 1400
+	winerror.ERROR_INVALID_THREAD_ID,      # 1444
+)
+_SHELL_CLASSES = frozenset((
+	'Progman', 'WorkerW', 'Shell_TrayWnd', 'Shell_SecondaryTrayWnd',
+))
+
+_CONSOLE_CLASSES = frozenset(('ConsoleWindowClass', 'PseudoConsoleWindow'))
+
+def _win_is_cloaked(hwnd:int)->bool:
+	val = wintypes.DWORD()
+	hr = winapi.dwmapi.DwmGetWindowAttribute(
+		hwnd, winapi.DWMWA_CLOAKED, ctypes.byref(val), ctypes.sizeof(val)
+	)
+	if hr != 0:
+		raise OSError(
+			f'DwmGetWindowAttribute({hwnd:#x}) failed:'
+			f' HRESULT {hr & 0xFFFFFFFF:#010x}'
+		)
+	return bool(val.value)
+
+def _win_is_main(hwnd:int)->bool:
+	''' Main app window: visible, unowned, not a tool/shell window,
+	not cloaked '''
+	if not win32gui.IsWindowVisible(hwnd):
+		return False
+	if win32gui.GetWindow(hwnd, win32con.GW_OWNER):
+		return False
+	if win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE) \
+	& win32con.WS_EX_TOOLWINDOW:
+		return False
+	if win32gui.GetClassName(hwnd) in _SHELL_CLASSES:
+		return False
+	return not _win_is_cloaked(hwnd)
+
+def _proc_windows(pid:int)->list[tuple[int, int]]:
+	''' Top-level windows of the process as (hwnd, thread_id) '''
+	result = []
+	def callback(hwnd, _):
+		tid, wpid = win32process.GetWindowThreadProcessId(hwnd)
+		if wpid == pid:
+			result.append((hwnd, tid))
+		return True
+	win32gui.EnumWindows(callback, None)
+	return result
+
+def _post_ignore_gone(func, *args):
+	''' Post a message; ignore only "target already gone" errors '''
+	try:
+		func(*args)
+	except pywintypes.error as e:
+		if e.winerror not in _GONE_ERRORS:
+			raise
+
 
 @dataclass
 class Process:
@@ -715,6 +830,7 @@ class Process:
 		Kill the current process.
 		Raises OSError if the process cannot be opened or terminated.
 		'''
+		self._check_protected()
 		handle = winapi.kernel32.OpenProcess(
 			win32con.PROCESS_TERMINATE, False, self.pid
 		)
@@ -772,7 +888,6 @@ class Process:
 			if i1 == -1:
 				return -1.0
 			time.sleep(interval)
-			i2, k2, u2 = _read_sys_cpu_time()
 			if i2 == -1:
 				return -1.0
 			sys_delta = (k2 + u2) - (k1 + u1)
@@ -805,6 +920,154 @@ class Process:
 			return (proc_delta / sys_delta) * 100.0
 		finally:
 			winapi.kernel32.CloseHandle(handle)
+
+	def _check_protected(self):
+		if self.name.lower() in ('dwm.exe', 'csrss.exe', 'winlogon.exe'):
+			raise OSError(f'Refusing to kill system process {self.name} ({self.pid})')
+
+	def close(self, timeout:float=10, quit_timeout:float=3
+	, kill_timeout:float=5)->bool:
+		r'''
+		Tries to close the process *softly* via an escalation chain:
+		  1. WM_SYSCOMMAND/SC_CLOSE to every main window (like clicking X)
+		  2. PostThreadMessage(WM_QUIT) to the UI threads
+		  3. TerminateProcess as last resort
+
+		Hung processes (any window not responding) skip straight
+		to step 3, like Task Manager's "End task".
+
+		Returns `True` if the process exited on its own,
+		`False` if it had to be killed.
+		Raises:
+		  ProcessLookupError — no process with this PID.
+		  pywintypes.error — e.g. access denied (elevated/system process).
+		  TimeoutError — killed, but didn't exit within *kill_timeout*
+		    (usually stuck in a driver).
+
+		We intentionally do NOT post raw WM_CLOSE to all windows — that
+		causes heap corruption (c0000374) in some apps, notably MS Access.
+		'''
+		self._check_protected()
+		try:
+			handle = win32api.OpenProcess(
+				win32con.SYNCHRONIZE | win32con.PROCESS_TERMINATE,
+				False, self.pid,
+			)
+		except pywintypes.error as e:
+			if e.winerror == winerror.ERROR_INVALID_PARAMETER:
+				raise ProcessLookupError(f'PID={self.pid} not found') from e
+			raise
+
+		def exited(seconds:float)->bool:
+			res = win32event.WaitForSingleObject(handle, int(seconds * 1000))
+			if res == win32event.WAIT_FAILED:
+				raise pywintypes.error(
+					win32api.GetLastError(), 'WaitForSingleObject'
+				)
+			return res == win32event.WAIT_OBJECT_0
+
+		try:
+			windows = _proc_windows(self.pid)
+			hung = any(winapi.user32.IsHungAppWindow(h) for h, _ in windows)
+			if windows and not hung:
+				main = [(h, t) for h, t in windows if _win_is_main(h)]
+				for hwnd, _ in main:
+					_post_ignore_gone(
+						win32gui.PostMessage, hwnd,
+						win32con.WM_SYSCOMMAND, win32con.SC_CLOSE, 0,
+					)
+				if main and exited(timeout):
+					return True
+				for tid in {t for _, t in (main or windows)}:
+					_post_ignore_gone(
+						win32api.PostThreadMessage, tid,
+						win32con.WM_QUIT, 0, 0,
+					)
+				if exited(quit_timeout):
+					return True
+			try:
+				win32api.TerminateProcess(handle, 1)
+			except pywintypes.error:
+				if exited(0):
+					return True
+				raise
+			if not exited(kill_timeout):
+				raise TimeoutError(
+					f'PID={self.pid} was terminated but did not exit'
+					f' in {kill_timeout} s'
+				)
+			return False
+		finally:
+			win32api.CloseHandle(handle)
+
+	def _open_for_close(self)->int:
+		''' Handle for waiting and killing. Reserves the PID. '''
+		try:
+			return win32api.OpenProcess(
+				win32con.SYNCHRONIZE | win32con.PROCESS_TERMINATE,
+				False, self.pid,
+			)
+		except pywintypes.error as e:
+			if e.winerror == winerror.ERROR_INVALID_PARAMETER:
+				raise ProcessLookupError(f'PID={self.pid} not found') from e
+			raise
+
+	@staticmethod
+	def _exited(handle:int, seconds:float)->bool:
+		res = win32event.WaitForSingleObject(handle, int(seconds * 1000))
+		if res == win32event.WAIT_FAILED:
+			raise pywintypes.error(win32api.GetLastError(), 'WaitForSingleObject')
+		return res == win32event.WAIT_OBJECT_0
+
+	def _terminate(self, handle:int, kill_timeout:float)->bool:
+		''' Last step of escalation. Returns True if it had exited
+		on its own just before, False if it was killed. '''
+		try:
+			win32api.TerminateProcess(handle, 1)
+		except pywintypes.error:
+			if self._exited(handle, 0):
+				return True
+			raise
+		if not self._exited(handle, kill_timeout):
+			raise TimeoutError(
+				f'PID={self.pid} was terminated but did not exit'
+				f' in {kill_timeout} s'
+			)
+		return False
+
+	def console_close(self, timeout:float=15, kill_timeout:float=5)->bool:
+		r'''
+		Closes a console program the way `taskkill /pid` (without /f)
+		does: WM_CLOSE to its console window -> the program gets
+		CTRL_CLOSE_EVENT (ffmpeg finalizes the output file).
+		Kills it if it doesn't exit in *timeout* seconds.
+
+		Returns `True` if the process exited on its own,
+		`False` if it had to be killed.
+		Raises:
+		  ProcessLookupError — no process with this PID.
+		  OSError — the process has no console window.
+		  pywintypes.error — e.g. access denied.
+		  TimeoutError — killed, but didn't exit in *kill_timeout*.
+		'''
+		self._check_protected()
+		handle = self._open_for_close()
+		try:
+			hwnds = [
+				h for h, _ in _proc_windows(self.pid)
+				if win32gui.GetClassName(h) in _CONSOLE_CLASSES
+			]
+			if not hwnds:
+				raise OSError(f'PID={self.pid} has no console window')
+			for hwnd in hwnds:
+				_post_ignore_gone(
+					win32gui.PostMessage, hwnd, win32con.WM_CLOSE, 0, 0
+				)
+			if self._exited(handle, timeout):
+				return True
+			return self._terminate(handle, kill_timeout)
+		finally:
+			win32api.CloseHandle(handle)
 
 
 def proc_list(name:str='', cmd_filter:str='', user_filter:str=''
@@ -931,80 +1194,12 @@ def proc_handle_num(process)->int:
 	if (pid := proc_get(process)) == None: return -1
 	return psutil.Process(pid=pid).num_handles()
 
-def proc_close(pid:int, timeout:int=10)->bool:
+def proc_close(pid:int, timeout:float=10)->bool:
 	r'''
-	Tries to close the process *softly* via an escalation chain:
-	  1. WM_SYSCOMMAND/SC_CLOSE to the main window (simulates clicking X)
-	  2. PostThreadMessage(WM_QUIT) to break the message loop
-	  3. Process.kill() as last resort
-
-	Returns `True` if the process exited cleanly within the timeout,
-	`False` if it had to be killed.
-
-	We intentionally do NOT post raw WM_CLOSE to all windows — that causes
-	heap corruption (c0000374) in some apps, notably MS Access.
-	See: Microsoft KB Q105520.
+	Closes the process softly, kills it if needed.
+	See `Process.close` for details.
 	'''
-
-	def find_windows(hwnd, lparam):
-		try:
-			tid, wpid = win32process.GetWindowThreadProcessId(hwnd)
-			if wpid == pid:
-				windows.append((hwnd, tid))
-		except Exception:
-			pass
-		return True
-	windows = []
-	try:
-		win32gui.EnumWindows(find_windows, None)
-	except Exception:
-		pass
-	if not windows:
-		try:
-			Process(pid).kill()
-		except OSError:
-			dev_print(f'PID={pid} was not found')
-		return False
-	main_hwnd = None
-	main_thread_id = windows[0][1]   # fallback: thread from any window
-	for hwnd, tid in windows:
-		if win32gui.IsWindowVisible(hwnd):
-			main_hwnd = hwnd
-			main_thread_id = tid
-			break
-	try:
-		handle = win32api.OpenProcess(win32con.SYNCHRONIZE, False, pid)
-	except pywintypes.error:
-		dev_print('process is gone')
-		return True
-	try:
-		if main_hwnd is not None:
-			try:
-				win32gui.PostMessage(
-					main_hwnd, win32con.WM_SYSCOMMAND,
-					win32con.SC_CLOSE, 0,
-				)
-			except Exception:
-				pass
-			result = win32event.WaitForSingleObject(handle, timeout * 1000)
-			if result == win32event.WAIT_OBJECT_0:
-				return True
-		try:
-			win32api.PostThreadMessage(
-				main_thread_id, win32con.WM_QUIT, 0, 0,
-			)
-		except Exception:
-			pass
-		result = win32event.WaitForSingleObject(handle, 3000)
-		if result == win32event.WAIT_OBJECT_0:
-			return True
-		try:
-			Process(pid).kill()
-		except OSError:
-			dev_print(f'PID={pid} was not found')
-		return False
-	finally:
-		win32api.CloseHandle(handle)
+	return Process(pid=pid).close(timeout=timeout)
 
 def proc_fpath(process)->str:
 	r'''

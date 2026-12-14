@@ -29,13 +29,34 @@ LockWorkStation = winapi.user32.LockWorkStation
 _GetAncestor = winapi.user32.GetAncestor
 _SendNotifyMessage = winapi.user32.SendNotifyMessageA
 _GetACP = winapi.kernel32.GetACP
-_WM_APPCOMMAND = 0x319
-_APPCOMMAND_VOLUME_MUTE = 0x80000
-_APPCOMMAND_VOLUME_DOWN = 0x90000
-_APPCOMMAND_VOLUME_UP = 0xA0000
+
+_GHOST_CLASS = 'Ghost'
 WIN_TASKBAR_CLS = 'Shell_TrayWnd'
 
-def win_get(window=None, class_name:str|None=None)->int:
+def win_unghost(hwnd: int) -> int:
+	r'''
+	If *hwnd* is a "Not Responding" ghost window (owned by dwm.exe),
+	returns the handle of the real hung window. Otherwise returns *hwnd*
+	unchanged.
+	Raises OSError if the ghost can't be resolved.
+	'''
+	if not hwnd:
+		return hwnd
+	if win32gui.GetClassName(hwnd) != _GHOST_CLASS:
+		return hwnd
+	ctypes.set_last_error(0)
+	real = winapi.user32.HungWindowFromGhostWindow(hwnd)
+	if not real:
+		err = ctypes.get_last_error()
+		raise OSError(
+			f'HungWindowFromGhostWindow({hwnd:#x}) failed: '
+			+ (ctypes.FormatError(err) if err else 'no hung window found'
+			   ' (app may have recovered and the ghost is gone)')
+		)
+	return real
+
+def win_get(window=None, class_name:str|None=None
+, unghost:bool=True)->int:
 	r'''
 	Returns window handle. If window is not specified then
 	finds foreground window.
@@ -43,21 +64,26 @@ def win_get(window=None, class_name:str|None=None)->int:
 
 		asrt( win_get('Total Commander*'), 0, '>' )
 		asrt( win_get('Non-existent window'), 0 )
+		asrt( bmark(win_get, ('Total Commander*',)), 3_000_000 )
+		asrt( bmark(win_get), 10_000 )
 
+	If the found window is a "Not Responding" ghost window (it
+	belongs to dwm.exe), the handle of the real hung window is
+	returned instead. Pass *unghost=False* to get the ghost itself.
 	'''
 	if isinstance(window, int):
-		return window
+		hwnd = window
 	elif isinstance(window, str):
 		if '*' in window:
-			if not (li := win_find(title=window.strip('*'), exact=False) ):
-				return 0
-			return li[0]
+			li = win_find(title=window.strip('*'), exact=False)
+			hwnd = li[0] if li else 0
 		else:
-			return win32gui.FindWindow(class_name, window)
-	elif not window and class_name:
-		return win32gui.FindWindow(class_name, window)
+			hwnd = win32gui.FindWindow(class_name, window)
+	elif (not window) and class_name:
+		hwnd = win32gui.FindWindow(class_name, None)
 	else:
-		return win32gui.GetForegroundWindow()
+		hwnd = win32gui.GetForegroundWindow()
+	return win_unghost(hwnd) if unghost else hwnd
 
 def registry_path_add(fullpath:str)->bool|str:
 	r'''
@@ -387,14 +413,36 @@ def win_is_visible(window=None)->bool:
 	else:
 		return False
 
-def win_close(window=None, wait:bool=True)->bool:
+def win_close(window=None, wait:bool=True, timeout:float=5.0)->bool:
 	r'''
-	Closes window and returns True on success.
+	Asks the window to close (WM_CLOSE, as the "X" button does).
+	The app may refuse or ask the user (e.g. "Save changes?").
+
+	*wait=False*: returns True as soon as the request is queued.
+	*wait=True*: waits up to *timeout* seconds for the window to be
+	destroyed. Returns True if it's gone, False if it's still there
+	(hung, waiting for the user, or the app refused to close).
+
+	Returns False if the window is not found.
+	Raises pywintypes.error if the message can't be sent
+	(e.g. ERROR_ACCESS_DENIED for an elevated window).
 	'''
-	if not (hwnd := win_get(window)): return False
-	func = win32gui.SendMessage if wait else win32gui.PostMessage
-	func(hwnd, win32con.WM_CLOSE, 0, 0)
-	return True
+	if not (hwnd := win_get(window)):
+		return False
+	tid, _ = win32process.GetWindowThreadProcessId(hwnd)
+	if tid == win32api.GetCurrentThreadId():
+		win32gui.SendMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+		return not win32gui.IsWindow(hwnd)
+	win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+	if not wait:
+		return True
+	deadline = time.monotonic() + timeout
+	while time.monotonic() < deadline:
+		if not win32gui.IsWindow(hwnd):
+			return True
+		time.sleep(0.05)
+	return not win32gui.IsWindow(hwnd)
+
 
 def win_coor_get(window=None)->tuple:
 	r'''
