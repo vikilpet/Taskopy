@@ -74,7 +74,7 @@ except ModuleNotFoundError:
 	import plugins.cache as cache
 
 APP_NAME = 'Taskopy'
-APP_VERSION = 'v2026-12-14'
+APP_VERSION = 'v2026-12-18'
 APP_FULLNAME = APP_NAME + ' ' + APP_VERSION
 if getattr(sys, 'frozen', False):
 	APP_PATH = os.path.dirname(sys.executable)
@@ -1066,7 +1066,10 @@ def win_activate(hwnd:int, topmost:bool=False, focus:bool=True):
 			| win32con.SWP_SHOWWINDOW | win32con.SWP_NOACTIVATE)
 	cur_hwnd = int(hwnd)
 	if winapi.user32.IsIconic(cur_hwnd):
-		winapi.user32.ShowWindow(cur_hwnd, win32con.SW_RESTORE)
+		if focus:
+			winapi.user32.ShowWindow(cur_hwnd, win32con.SW_RESTORE)
+		else:
+			winapi.user32.ShowWindow(cur_hwnd, win32con.SW_SHOWNOACTIVATE)
 	fg_hwnd = winapi.user32.GetForegroundWindow()
 	if fg_hwnd == cur_hwnd:
 		if topmost:
@@ -1078,16 +1081,16 @@ def win_activate(hwnd:int, topmost:bool=False, focus:bool=True):
 	winapi.user32.GetWindowThreadProcessId(fg_hwnd, ctypes.byref(fg_tid))
 	winapi.user32.GetWindowThreadProcessId(cur_hwnd, ctypes.byref(cur_tid))
 	if fg_tid.value == cur_tid.value:
-		winapi.user32.SetForegroundWindow(cur_hwnd)
-	else:
+		if focus:
+			winapi.user32.SetForegroundWindow(cur_hwnd)
+	elif focus:
 		winapi.user32.AttachThreadInput(fg_tid, cur_tid, True)
 		try:
-			if focus:
-				winapi.user32.BringWindowToTop(cur_hwnd)
-				winapi.user32.SetActiveWindow(cur_hwnd)
-				winapi.user32.SetForegroundWindow(cur_hwnd)
-				winapi.user32.SetFocus(cur_hwnd)
-				winapi.user32.ShowWindow(cur_hwnd, win32con.SW_SHOW)
+			winapi.user32.BringWindowToTop(cur_hwnd)
+			winapi.user32.SetActiveWindow(cur_hwnd)
+			winapi.user32.SetForegroundWindow(cur_hwnd)
+			winapi.user32.SetFocus(cur_hwnd)
+			winapi.user32.ShowWindow(cur_hwnd, win32con.SW_SHOW)
 		finally:
 			winapi.user32.AttachThreadInput(fg_tid, cur_tid, False)
 	if topmost:
@@ -1104,7 +1107,7 @@ def win_activate(hwnd:int, topmost:bool=False, focus:bool=True):
 
 def app_win_icon_set(hwnd:int):
 	r'''
-	Apply the program icon to the window.  
+	Apply the application icon to the window.  
 	'''
 	win32gui.SendMessage(hwnd, win32con.WM_SETICON
 	, win32con.ICON_SMALL, app.icons[0])
@@ -1692,8 +1695,7 @@ def dialog(
 					msg_err(f'dialog: wrong parameters: ({exc_text()})')
 		return S_OK
 
-	if focus == 'auto':
-		focus = task_is_manual()
+	if focus == 'auto': focus = task_is_manual()
 	if content: content = str(content)
 	if title == '':
 		title = func_name_human(task_name())
@@ -3386,7 +3388,13 @@ def task_is_manual(human_caller:set={tcon.CALLER_MENU, tcon.CALLER_HOTKEY
 	if is_con(): return True
 	tname = task_name()
 	if not tname: return False
-	task = app.tasks.task_dict.get(tname)
+	try:
+		task = app.tasks.task_dict.get(tname)
+	except AttributeError:
+		if is_con():
+			return True
+		else:
+			return False
 	if not task: return False
 	return task.get('_caller') in human_caller
 

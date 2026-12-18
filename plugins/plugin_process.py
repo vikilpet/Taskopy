@@ -216,16 +216,20 @@ def _read_cmdline(handle):
 
 
 def _read_user(handle):
-	r"""
-	Return 'DOMAIN\\User' for the process behind *handle*,
-	or None if the token cannot be opened.
-	"""
+	r'''
+	Return 'DOMAIN\\User' for the process behind *handle*, or None if the
+	token cannot be opened or its user SID cannot be resolved to a name.
+
+	Never raises; any failure yields None. See `Process.username` for the
+	typical reasons (process already exited, untranslatable SID).
+	'''
 	try:
 		token = win32security.OpenProcessToken(handle, winapi.TOKEN_QUERY)
 		sid, _ = win32security.GetTokenInformation(token, win32security.TokenUser)
 		user, domain, _ = win32security.LookupAccountSid(None, sid)
 		return f'{domain}\\{user}'
-	except Exception:
+	except pywintypes.error as e:
+		tprint(f'username({handle}) failed: {e.winerror}')
 		return None
 
 def _read_session_id(pid: int) -> int:
@@ -681,7 +685,7 @@ def proc_owner(process)->str:
 
 def proc_exists(pid:int)->bool:
 	r'''
-	Returns True if the PID exists.  
+	Returns True if the PID exists and the process is still running.
 
 		pid = proc_get('explorer.exe')
 		asrt(proc_exists(pid), True)
@@ -689,12 +693,14 @@ def proc_exists(pid:int)->bool:
 
 	'''
 	try:
-		h_process = win32api.OpenProcess(win32con.PROCESS_QUERY_INFORMATION
+		h_process = win32api.OpenProcess(win32con.PROCESS_QUERY_LIMITED_INFORMATION
 		, False, pid)
+	except win32api.error as err:
+		return err.winerror == 5
+	try:
+		return win32process.GetExitCodeProcess(h_process) == win32con.STILL_ACTIVE
+	finally:
 		win32api.CloseHandle(h_process)
-		return True
-	except win32api.error:
-		return False
 
 _GONE_ERRORS = (
 	winerror.ERROR_INVALID_WINDOW_HANDLE,  # 1400
@@ -787,13 +793,33 @@ class Process:
 		return self.cmdline.split() if self.cmdline else []
 
 	@functools.cached_property
-	def username(self) -> str:
+	def username(self, not_found:str='<?>') -> str:
+		r'''
+		Return the name of the user owning this process as *DOMAIN\\User*
+		(*Computer\\User* for local accounts); with *strip_pc* set, the
+		*DOMAIN\* / Computer\* prefix is removed.
+
+		Returns `''` instead of raising when the owner cannot be determined.
+		This happens occasionally even for processes owned by the current,
+		non-elevated user, typically because:
+
+		- the process exited between *OpenProcess* and *OpenProcessToken*
+		-- its token is already released (*ERROR_ACCESS_DENIED*);
+		- *LookupAccountSid* could not translate the token's SID
+		(*ERROR_NONE_MAPPED*): no local LSA cache entry and the domain
+		controller unreachable -- mostly domain accounts;
+		- the SID has no resolvable account name (deleted account, Azure AD
+		*S-1-12-1-...* SID not yet cached).
+
+		Note: an empty result is memoized for the lifetime of this
+		*Process* instance and is not retried.
+		'''
 		if self._user:
 			return self._user
 		usr = self._safe_handle(
-			win32con.PROCESS_QUERY_LIMITED_INFORMATION,
-			_read_user,
-			default=''
+			win32con.PROCESS_QUERY_LIMITED_INFORMATION
+			, _read_user
+			, default=not_found
 		)
 		if usr and self.strip_pc and '\\' in usr:
 			usr = usr.split('\\', 1)[1]

@@ -15,6 +15,8 @@ import html
 import psutil
 import tempfile
 import win32file
+import win32net
+import ipaddress
 import unicodedata
 import struct
 from io import BytesIO
